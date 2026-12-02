@@ -49,8 +49,10 @@ RSpec.describe "lazy sync, against the Rails API of this Rails version" do
       seen = begin
         returned = record.public_send(name, *args)
         returned = returned.attributes if returned.is_a?(ActiveRecord::Base)
-        # (sorted: a lazy record may have its attributes in another order)
+        # (sorted: a lazy record may have its attributes in another order, and
+        # in Rails 6.0 their names)
         returned = returned.sort_by { |key, _| key.to_s } if returned.is_a?(Hash)
+        returned = returned.sort if returned.is_a?(Array) && returned.all? { |value| value.is_a?(String) }
         [returned, record.changed, record.attributes.sort].inspect
       rescue StandardError, ScriptError => e
         e.class.name
@@ -69,13 +71,15 @@ RSpec.describe "lazy sync, against the Rails API of this Rails version" do
     :accessed_fields,                    # lists what was read: a lazy record has read less
     :attribute_changed_in_place?,        # nil instead of false for an attribute nothing has read
     :pretty_print_instance_variables,    # Ruby's pp, which lists our instance variable
+    :unloadable,                         # of the Rails 6 autoloader: about a constant, true only the first time
     :touch_later                         # with a json attribute name: writes a time to it, saved by nothing
   ].freeze
 
-  # Whether Rails documents a method, or marks it `# :nodoc:` where it is defined.
+  # Whether Rails documents a method, or marks it `# :nodoc:` where it is
+  # defined. (Rails 6 has `# :nodoc` for some.)
   def documented?(name)
     file, line = lazy_class.instance_method(name).source_location
-    !(file && File.exist?(file) && File.readlines(file)[line - 1].to_s.include?(":nodoc:"))
+    !(file && File.exist?(file) && File.readlines(file)[line - 1].to_s.include?(":nodoc"))
   end
 
   let(:differing) do
