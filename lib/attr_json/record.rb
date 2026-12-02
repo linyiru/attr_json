@@ -29,9 +29,10 @@ module AttrJson
       self.attr_json_registry = AttrJson::AttributeDefinition::Registry.new
 
       # Ensure that rails attributes tracker knows about values we just fetched.
-      # A record loaded from the db puts that off until they are needed: see LazySync.
+      # A record loaded from the db does it later, an attribute at a time, unless
+      # a callback that ran before this one has used a json attribute: see LazySync.
       after_initialize do
-        attr_json_sync_to_rails_attributes unless attr_json_start_lazy_sync
+        attr_json_sync_to_rails_attributes unless @attr_json_synced_names&.empty?
       end
 
       # After a safe, rails attribute dirty tracking ends up re-creating
@@ -41,7 +42,6 @@ module AttrJson
         attr_json_sync_to_rails_attributes
       end
 
-      # Included in the class itself, after us, for its methods to be found before ours.
       include AttrJson::Record::LazySync
     end
 
@@ -55,47 +55,51 @@ module AttrJson
     # mutation of mutable object will effect both places, for instance for dirty
     # tracking.
     def attr_json_sync_to_rails_attributes
-      attr_json_sync_definitions(self.class.attr_json_registry.definitions)
+      @attr_json_synced_names = nil # nothing is left for LazySync to do
+      attr_json_sync_definitions(self.class.attr_json_registry.definitions.group_by(&:container_attribute))
     end
 
     private
 
-    def attr_json_sync_definitions(definitions)
-      definitions.group_by(&:container_attribute).each_pair do |container_attribute, container_definitions|
-        attr_json_sync_from_container(container_attribute, container_definitions)
-      end
-    end
+    # The sync, for the attributes given by container: LazySync does it for one, or for those left.
+    def attr_json_sync_definitions(definitions_by_container)
+      definitions_by_container.each_pair do |container_attribute, definitions|
+        begin
+          # column may have eg been left out of an explicit 'select'
+          next unless has_attribute?(container_attribute)
 
-    def attr_json_sync_from_container(container_attribute, definitions)
-      # column may have eg been left out of an explicit 'select'
-      return unless has_attribute?(container_attribute)
+          # (#[] and not its reader, here and in our getter and setter: the reader is for
+          # callers, who can change any value in the container: see LazySync)
+          container_value    = self[container_attribute]
 
-      container_value    = public_send(container_attribute)
+          # isn't expected to be possible to be nil rather than empty hash, but
+          # if it is from some edge case, well, we don't have values to sync, fine
+          next if container_value.nil?
 
-      # isn't expected to be possible to be nil rather than empty hash, but
-      # if it is from some edge case, well, we don't have values to sync, fine
-      return if container_value.nil?
+          definitions.each do |attribute_def|
+            # a String, as Rails would make one of a Symbol in each of the three calls below
+            attr_name     = AttrJson.efficient_to_s(attribute_def.name)
+            value         = container_value[attribute_def.store_key]
 
-      definitions.each do |attribute_def|
-        attr_name     = attribute_def.name
-        value         = container_value[attribute_def.store_key]
+            unless value.nil?
+              # TODO, can we just make this use the setter?
+              write_attribute(attr_name, value)
 
-        unless value.nil?
-          # TODO, can we just make this use the setter?
-          write_attribute(attr_name, value)
+              # (not `if persisted?`: LazySync also syncs a record being destroyed)
+              clear_attribute_change(attr_name) unless new_record?
 
-          clear_attribute_change(attr_name) if persisted?
-
-          # writing and clearning will result in a new object stored in
-          # rails attributes, we want
-          # to make sure the exact same object is in the json attribute,
-          # so in-place mutation changes to it are reflected in both places.
-          container_value[attribute_def.store_key] = read_attribute(attr_name)
+              # writing and clearning will result in a new object stored in
+              # rails attributes, we want
+              # to make sure the exact same object is in the json attribute,
+              # so in-place mutation changes to it are reflected in both places.
+              container_value[attribute_def.store_key] = read_attribute(attr_name)
+            end
+          end
+        rescue AttrJson::Type::Model::BadCast, AttrJson::Type::PolymorphicModel::TypeError => e
+          # There was bad data in the DB, we're just going to skip the Rails attribute sync.
+          # Should we log?
         end
       end
-    rescue AttrJson::Type::Model::BadCast, AttrJson::Type::PolymorphicModel::TypeError => e
-      # There was bad data in the DB, we're just going to skip the Rails attribute sync.
-      # Should we log?
     end
 
     class_methods do
@@ -220,26 +224,23 @@ module AttrJson
         _attr_jsons_module.module_eval do
           define_method("#{name}=") do |value|
             # rails dirty tracking needs the value from the db to compare to
-            attr_json_sync_attribute_if_unsynced(name)
+            attr_json_lazy_sync(name) if @attr_json_synced_names
 
             super(value) # should write to rails attribute
 
             # write to container hash, with value read from attribute to try to keep objects
             # sync'd to exact same object in rails attribute and container hash.
             attribute_def = self.class.attr_json_registry.fetch(name.to_sym)
-            attr_json_container(attribute_def.container_attribute)[attribute_def.store_key] = read_attribute(name)
+            self[attribute_def.container_attribute][attribute_def.store_key] = read_attribute(name)
           end
 
           define_method("#{name}") do
+            # the caller may change the value in place, which rails only sees in a synced attribute
+            attr_json_lazy_sync(name) if @attr_json_synced_names
+
             # read from container hash -- we consider that the canonical location.
             attribute_def = self.class.attr_json_registry.fetch(name.to_sym)
-
-            if @attr_json_lazily_synced
-              attr_json_sync_attribute_if_unsynced(name)
-              attr_json_container(attribute_def.container_attribute)[attribute_def.store_key]
-            else
-              public_send(attribute_def.container_attribute)[attribute_def.store_key]
-            end
+            self[attribute_def.container_attribute][attribute_def.store_key]
           end
         end
 

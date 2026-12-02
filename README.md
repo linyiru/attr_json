@@ -451,7 +451,9 @@ record.name                       # syncs `name`
 record.json_attributes["name"]    # syncs every attribute, since you could change any of them through the hash
 ```
 
-Nothing you can observe should depend on when the sync happened. If you find something that does, or you read ActiveRecord attributes in a way we do not cover (such as `_read_attribute`), a class can go back to syncing everything on load:
+One thing you can observe depends on when the sync happened: a record loaded from a row that lacks keys for attributes with a default (every `array: true` attribute has one). Reading the container fills in the defaults, which ActiveRecord takes for a change. Such a record used to be `changed?` as soon as it was loaded; now it is once you have used one of its attr_json attributes. A `save` writes the defaults either way.
+
+Nothing else should. If you find something that does, or you read ActiveRecord attributes in a way we do not cover (such as `_read_attribute`; `record[:json_attributes]` also returns the container without a sync), a class can go back to syncing everything on load:
 
 ```ruby
 class MyModel < ActiveRecord::Base

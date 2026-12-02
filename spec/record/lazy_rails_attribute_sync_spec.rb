@@ -109,6 +109,9 @@ RSpec.describe "lazy sync to rails attributes" do
     "read_attribute and []" => ->(record) {
       [record.read_attribute(:str), record[:int], record["bool"], record.read_attribute("other_str"), record[:embedded]]
     },
+    "read_attribute with a name that is no attribute" => ->(record) {
+      [record.read_attribute(nil), record.read_attribute(:no_such_attribute), record.read_attribute(7)]
+    },
     "attribute_present?" => ->(record) { [record.attribute_present?(:str), record.attribute_present?(:date), record.has_attribute?(:int)] },
     "pretty_print" => ->(record) {
       require "pp"
@@ -131,7 +134,7 @@ RSpec.describe "lazy sync to rails attributes" do
       [
         record.changed, record.changed_attributes, record.changes_to_save, record.attributes_in_database,
         record.str_changed?, record.attribute_changed?(:int), record.str_change, record.embedded_change,
-        record.will_save_change_to_str?, record.str_change_to_be_saved, record.attribute_changed_in_place?(:str),
+        record.will_save_change_to_str?, record.str_change_to_be_saved,
         record.saved_changes, record.str_previously_changed?, record.str_previous_change, record.saved_change_to_int?,
         record.str_before_last_save
       ]
@@ -198,6 +201,10 @@ RSpec.describe "lazy sync to rails attributes" do
     "a save with no changes" => ->(record) {
       record.save!
       [record.saved_changes, record.attributes.except("id")]
+    },
+    "a save, then the value before it of an attribute nobody read" => ->(record) {
+      record.update!(string_type: "new")
+      [record.str_before_last_save, record.attribute_before_last_save(:int), record.saved_change_to_str?, record.saved_changes.keys]
     },
     "a string mutated in place" => ->(record) {
       record.str << "more"
@@ -368,9 +375,26 @@ RSpec.describe "lazy sync to rails attributes" do
       copy.str << "more"
       [copy.changes, record.changes, copy.read_attribute(:int)]
     },
+    "clone, then both are written" => ->(record) {
+      copy = record.clone
+      record.attributes
+      record.int = 8
+      copy.str = "new"
+      [record.changes, copy.changes, copy.int_was, record.str_was]
+    },
+    "clone(freeze: true)" => ->(record) {
+      copy = record.clone(freeze: true)
+      [copy.frozen?, copy.str, copy.read_attribute(:int), copy.embedded, record.frozen?]
+    },
     "becomes" => ->(record) {
       other = record.becomes(BecomeTargetProduct)
       [other.str_was, other.read_attribute(:int), other.changed?, other.attributes.except("id")]
+    },
+    "becomes, then a write through what it became" => ->(record) {
+      other = record.becomes(BecomeTargetProduct)
+      other.str = "new"
+      other.str_array << "two"
+      [record.str, record.str_was, record.str_changed?, record.str_array_changed?, other.changes, record.changes]
     },
     "becomes, after an in place mutation" => ->(record) {
       record.str << "more"
@@ -392,32 +416,6 @@ RSpec.describe "lazy sync to rails attributes" do
     "to_yaml" => ->(record) {
       require "yaml"
       record.to_yaml.gsub(/(Eager|Lazy)SyncProduct/, "Product").sub(/name: id\n\s+value_before_type_cast: \d+/, "name: id")
-    },
-    "a row without the keys that have defaults: dirty tracking" => ->(record) {
-      record.class.where(id: record.id).update_all("json_attributes = '{}', other_attributes = '{}'")
-      loaded = record.class.find(record.id)
-      [
-        loaded.changed?, loaded.changed.sort, loaded.changes, loaded.changed_attributes, loaded.attributes_in_database,
-        loaded.has_changes_to_save?, loaded.changes_to_save, loaded.changed_attribute_names_to_save.sort
-      ]
-    },
-    "a row without the keys that have defaults: dirty tracking of the container" => ->(record) {
-      record.class.where(id: record.id).update_all("json_attributes = '{}'")
-      [
-        record.class.find(record.id).json_attributes_changed?,
-        record.class.find(record.id).attribute_changed?(:json_attributes),
-        record.class.find(record.id).will_save_change_to_json_attributes?,
-        record.class.find(record.id).json_attributes_change,
-        record.class.find(record.id).json_attributes_change_to_be_saved,
-        record.class.find(record.id).json_attributes_was,
-        record.class.find(record.id).str_changed?
-      ]
-    },
-    "a row without the keys that have defaults: saved if changed" => ->(record) {
-      record.class.where(id: record.id).update_all("json_attributes = '{}'")
-      loaded = record.class.find(record.id)
-      loaded.save! if loaded.changed?
-      [loaded.saved_changes, loaded.str]
     },
     "a row without the keys that have defaults: saved" => ->(record) {
       record.class.where(id: record.id).update_all("json_attributes = '{}'")
@@ -513,6 +511,109 @@ RSpec.describe "lazy sync to rails attributes" do
       expect(stored(lazy_id)).to eq(stored(eager_id))
       expect(lazy_updates).to eq(eager_updates)
     end
+  end
+
+  # as the sync on load does, which leaves it to whoever reads the value to get the error
+  it "does not change: dirty tracking of a row with a value that can't be cast" do
+    scenario = ->(klass) {
+      id = create_row
+      klass.where(id: id).update_all(%q{json_attributes = '{"embedded": "not a hash"}'})
+      record = klass.find(id)
+      [record.changed?, record.changes, record.has_changes_to_save?, record.string_type]
+    }
+
+    expect(scenario.call(lazy_class)).to eq(scenario.call(eager_class))
+    expect(scenario.call(lazy_class)).to eq([false, {}, false, "column"])
+  end
+
+  # the callback runs before the sync on load, which such a record then does not put off
+  it "does not change: a record that an after_find callback of its class writes" do
+    observed = lambda do |klass|
+      callback_class = stub_unique_const("WritingCallbackProduct", Class.new(klass) do
+        after_find do
+          self.str = "callback"
+          str_array << "callback"
+        end
+      end)
+      record = callback_class.find(create_row)
+      [record.changes, record.str_was, record.str_changed?, record.str_array_changed?, record.read_attribute(:int)]
+    end
+
+    expect(observed.call(lazy_class)).to eq(observed.call(eager_class))
+  end
+
+  it "does not change: a record that a callback declared ahead of AttrJson::Record writes" do
+    observed = lambda do |lazy|
+      early_class = stub_unique_const("EarlyWritingProduct", Class.new(ActiveRecord::Base) do
+        self.table_name = "products"
+        after_find { self.int = 8 }
+        after_initialize { self.str = "callback" if persisted? }
+
+        include AttrJson::Record
+        attr_json :str, :string, default: "default"
+        attr_json :int, :integer, default: 0
+        define_singleton_method(:attr_json_lazy_sync?) { lazy }
+      end)
+      id = create_row
+      record = early_class.find(id)
+      before_save = [record.str, record.int, record.changes.keys.sort, record.str_was, record.int_change]
+      record.save!
+      [before_save, stored(id)[1].slice("str", "int")]
+    end
+
+    expect(observed.call(true)).to eq(observed.call(false))
+  end
+
+  # the sync puts the normalized value into the container, and the save writes it
+  it "does not change: a save, of a value that its rails attribute normalizes", if: ActiveRecord::Base.respond_to?(:normalizes) do
+    saved = lambda do |klass|
+      normalizing_class = stub_const("NormalizingProduct", Class.new(klass) do
+        normalizes :str, with: ->(str) { str.strip }
+      end)
+      id = create_row
+      klass.where(id: id).update_all(%q{json_attributes = jsonb_set(json_attributes, '{str}', '"  stored  "')})
+      record = normalizing_class.find(id)
+      record.string_type = "new"
+      record.save!
+      stored(id)
+    end
+
+    expect(saved.call(lazy_class)).to eq(saved.call(eager_class))
+    expect(saved.call(lazy_class)[1]).to include("str" => "stored")
+  end
+
+  # text_field asks for str_came_from_user?, and then for str_before_type_cast or str
+  describe "a form field", type: :helper do
+    def fields(record)
+      helper.fields_for(:product, record) do |form|
+        form.text_field(:str) + form.number_field(:int) + form.text_area(:other_str) + form.check_box(:bool)
+      end
+    end
+
+    it "has the stored value" do
+      html = fields(lazy_class.find(create_row))
+
+      expect(html).to eq(fields(eager_class.find(create_row)))
+      expect(html).to include('value="stored"', 'value="7"', "stored</textarea>")
+      expect(html).not_to include("default", "checked")
+    end
+  end
+
+  # Rails then generates no attribute methods, and has no reader for our container reader to call
+  it "reads a record of a table Rails does not see, such as a temporary one" do
+    ActiveRecord::Base.connection.create_table(:lazy_sync_temporary, temporary: true) { |t| t.jsonb :json_attributes }
+    temporary_class = stub_const("TemporaryProduct", Class.new(ActiveRecord::Base) do
+      include AttrJson::Record
+
+      self.table_name = "lazy_sync_temporary"
+      attr_json :str, :string, default: "default"
+    end)
+    ActiveRecord::Base.connection.execute(%q{INSERT INTO lazy_sync_temporary (json_attributes) VALUES ('{"str": "stored"}')})
+    record = temporary_class.first
+
+    expect([record.str, record.read_attribute(:str), record.json_attributes, record.changed?]).to eq(
+      ["stored", "stored", { "str" => "stored" }, false]
+    )
   end
 
   describe "a class with alias_attribute for a json attribute" do
@@ -780,6 +881,98 @@ RSpec.describe "lazy sync to rails attributes" do
     end
   end
 
+  # The few things listed at the top of AttrJson::Record::LazySync.
+  describe "what does depend on when the sync happens" do
+    # Reading a container adds the defaults, which Rails takes for a change of it.
+    describe "a row without the keys that have defaults" do
+      def load_bare(klass)
+        id = create_row
+        klass.where(id: id).update_all("json_attributes = '{}', other_attributes = '{}'")
+        klass.find(id)
+      end
+
+      it "is changed once a json attribute or a container was used, where a record synced on load is from the start" do
+        eager, lazy = load_bare(eager_class), load_bare(lazy_class)
+
+        expect([eager.changed?, eager.changed.sort]).to eq [true, %w[json_attributes other_attributes]]
+        expect([lazy.changed?, lazy.changed, lazy.json_attributes_changed?]).to eq [false, [], false]
+
+        lazy.str
+        expect([lazy.changed?, lazy.changed, lazy.json_attributes_changed?]).to eq [true, %w[json_attributes], true]
+
+        lazy.other_attributes
+        expect(lazy.changes).to eq(eager.changes)
+      end
+
+      it "is saved with the defaults by a save, but not by one that asks first whether the record is changed" do
+        eager, lazy = load_bare(eager_class), load_bare(lazy_class)
+
+        expect(count_updates { eager.save! if eager.changed? }).to eq 1
+        expect(count_updates { lazy.save! if lazy.changed? }).to eq 0
+        expect(count_updates { lazy.save! }).to eq 1
+        expect(stored(lazy.id)).to eq(stored(eager.id))
+      end
+
+      it "can be locked, where a record synced on load has unpersisted changes" do
+        eager, lazy = load_bare(eager_class), load_bare(lazy_class)
+
+        expect { eager.lock! }.to raise_error(RuntimeError, /unpersisted changes/)
+        expect(lazy.lock!).to equal(lazy)
+      end
+    end
+
+    # It runs before the sync on load, which then is not put off.
+    describe "a callback that runs before the sync on load" do
+      it "reads the stored value from a rails attribute, where it used to read the default" do
+        observed = lambda do |klass|
+          callback_class = stub_unique_const("CallbackProduct", Class.new(klass) do
+            attr_accessor :read_in_callback
+
+            after_find do
+              self.read_in_callback = [read_attribute(:int), int]
+            end
+          end)
+          callback_class.find(create_row).read_in_callback
+        end
+
+        expect(observed.call(eager_class)).to eq [0, 7]
+        expect(observed.call(lazy_class)).to eq [7, 7]
+      end
+
+      it "does so also when declared ahead of AttrJson::Record" do
+        early_class = stub_unique_const("EarlyCallbackProduct", Class.new(ActiveRecord::Base) do
+          self.table_name = "products"
+          attr_accessor :read_in_callback
+
+          after_find do
+            self.read_in_callback = [read_attribute(:int), str]
+          end
+
+          include AttrJson::Record
+          attr_json :str, :string, default: "default"
+          attr_json :int, :integer, default: 0
+        end)
+
+        expect(early_class.find(create_row).read_in_callback).to eq [7, "stored"]
+      end
+    end
+
+    # We read a container with #[] ourselves, so that has no sync.
+    it "is a value changed in the container that `record[:json_attributes]` hands out" do
+      observed = lambda do |klass|
+        id = create_row
+        record = klass.find(id)
+        record[:other_attributes]["other_str"] << "more"
+        before_save = [record.other_str, record.other_str_changed?, record.other_str_was]
+        record.save!
+        [before_save, stored(id)[2]["other_str"]]
+      end
+
+      expect(observed.call(eager_class)).to eq [["storedmore", true, "stored"], "storedmore"]
+      expect(observed.call(lazy_class)).to eq [["storedmore", false, "storedmore"], "storedmore"]
+    end
+  end
+
   describe "when the sync happens" do
     let!(:record) { lazy_class.find(create_row) }
 
@@ -854,6 +1047,15 @@ RSpec.describe "lazy sync to rails attributes" do
       new_record = lazy_class.new(int: 7)
       expect(new_record.instance_variable_get(:@attributes).to_hash).to include("int" => 7, "str" => "default")
       expect(new_record.changes).to include("int" => [0, 7])
+    end
+
+    it "is right away for a new record loaded from YAML, which Rails treats as found" do
+      changes = lambda do |klass|
+        yaml = klass.new(int: 7, str: "new").to_yaml
+        (YAML.respond_to?(:unsafe_load) ? YAML.unsafe_load(yaml) : YAML.load(yaml)).changes
+      end
+
+      expect(changes.call(lazy_class)).to eq(changes.call(eager_class))
     end
   end
 end
